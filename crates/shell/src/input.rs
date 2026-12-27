@@ -1089,6 +1089,7 @@ impl App {
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
+            Key::SwitchClick(sx, sy) => self.switch_click(sx, sy),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
                 self.end_switch(to.is_none());
@@ -1132,6 +1133,18 @@ impl App {
     pub fn open_switcher(&mut self) {
         if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
             self.open(What::Switcher, Some(self.here()), None);
+            keys::watch_mouse(true);
+        }
+    }
+    fn switch_click(&mut self, sx: i32, sy: i32) {
+        let Some(What::Switcher) = self.panel() else { return };
+        let monitor = self.shown.panel.as_ref().map(|p| p.monitor);
+        let inside = self.screens.iter().find(|s| Some(s.m.id) == monitor).is_some_and(|s| {
+            let (x, y) = s.desktop_point(sx, sy);
+            point_in_switcher(s.surface(Slot::Pop).map(|p| p.rect), x, y)
+        });
+        if !inside {
+            self.end_switch(true);
         }
     }
     fn end_switch(&mut self, back: bool) {
@@ -1144,6 +1157,7 @@ impl App {
     pub fn clear_switch(&mut self) {
         self.cancel(Tick::Switcher);
         keys::SWITCHING.store(false, Relaxed);
+        keys::watch_mouse(false);
         self.st.switch.clear();
         self.switch_all.clear();
     }
@@ -1322,6 +1336,10 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     }
 }
 
+fn point_in_switcher(pop: Option<Rect>, x: f32, y: f32) -> bool {
+    pop.is_some_and(|r| r.contains(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,5 +1374,23 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn switcher_dismisses_only_on_clicks_outside_its_bounds() {
+        let pop = Some(rect(400.0, 260.0, 1120.0, 560.0));
+        // Inside: center, card edge, padding.
+        assert!(point_in_switcher(pop, 960.0, 540.0));
+        assert!(point_in_switcher(pop, 400.0, 260.0));
+        // Outside: all four sides.
+        assert!(!point_in_switcher(pop, 399.0, 540.0));
+        assert!(!point_in_switcher(pop, 1521.0, 540.0));
+        assert!(!point_in_switcher(pop, 960.0, 259.0));
+        assert!(!point_in_switcher(pop, 960.0, 821.0));
+        // Multi-monitor negative/offset coordinates.
+        assert!(!point_in_switcher(pop, -500.0, 300.0));
+        assert!(!point_in_switcher(pop, 2500.0, 300.0));
+        // Missing surface is treated as outside (safe dismissal).
+        assert!(!point_in_switcher(None, 960.0, 540.0));
     }
 }

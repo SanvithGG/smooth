@@ -28,6 +28,8 @@ pub enum Key {
     Switch(bool),
     /// Alt released: go to the chosen window.
     SwitchDone,
+    /// A mouse button was pressed at `(x, y)` desktop pixels while the switcher was open.
+    SwitchClick(i32, i32),
     /// A key pressed while the switcher is open.
     SwitchKey(u16),
     VolumeUp,
@@ -314,6 +316,47 @@ fn native(v: VIRTUAL_KEY, shift: bool) -> bool {
 
 thread_local! {
     static STATE: RefCell<(Machine, Option<Post<Key>>)> = RefCell::new((Machine::default(), None));
+    static MOUSE_HOOK: RefCell<Option<HHOOK>> = const { RefCell::new(None) };
+}
+
+const WATCH_MOUSE: u32 = WM_APP + 1;
+
+fn set_mouse_hook(on: bool) {
+    MOUSE_HOOK.with_borrow_mut(|slot| unsafe {
+        if on && slot.is_none() {
+            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
+                *slot = Some(h);
+            }
+        } else if !on {
+            if let Some(h) = slot.take() {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+    });
+}
+
+/// Watch for clicks outside the window switcher while it is open.
+pub fn watch_mouse(on: bool) {
+    let t = THREAD.load(Relaxed);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, WATCH_MOUSE, WPARAM(on as usize), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 && SWITCHING.load(Relaxed) && matches!(w.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            let m = &*(l.0 as *const MSLLHOOKSTRUCT);
+            STATE.with_borrow(|(_, post)| {
+                if let Some(p) = post.as_ref() {
+                    p(Key::SwitchClick(m.pt.x, m.pt.y));
+                }
+            });
+        }
+        CallNextHookEx(None, code, w, l)
+    }
 }
 
 const OURS: usize = 0x534d_4f4f;
@@ -408,7 +451,12 @@ pub fn start(post: Post<Key>) {
         THREAD.store(GetCurrentThreadId(), Relaxed);
         let _ = tx.send(());
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WATCH_MOUSE {
+                set_mouse_hook(m.wParam.0 != 0);
+            }
+        }
+        set_mouse_hook(false);
         if let Ok(h) = h {
             let _ = UnhookWindowsHookEx(h);
         }
