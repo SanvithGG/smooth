@@ -2341,6 +2341,7 @@ impl App {
         let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
         let behind = wins::behind_desktop();
+        let scaling = if self.st.cfg.games.step_aside { wins::scaling_overlay_monitors(&behind) } else { Vec::new() };
         self.reached.clear();
         for s in &self.screens {
             let reaches = |w: &wins::Win| wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
@@ -2349,7 +2350,7 @@ impl App {
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = in_sight(&self.st.wins, &behind).find(|w| w.monitor == s.m.id).map(|w| w.hwnd);
-            if self.xbox || [Some(front).filter(|h| !behind.contains(h)), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
+            if self.xbox || scaling.contains(&s.m.id) || [Some(front).filter(|h| !behind.contains(h)), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
                 covered.push(s.m.id);
             }
         }
@@ -2363,7 +2364,8 @@ impl App {
         let front_is_game = !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            self.xbox || wins::fullscreen(front).is_some() && known || wins::game_running()
+            let scaling_active = scaling_front_is_game(&scaling, front, known, || wins::is_desktop(front), || wins::monitor_of(front), || wins::shell_overlay(front));
+            self.xbox || wins::fullscreen(front).is_some() && known || scaling_active || wins::game_running()
         };
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
         let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
@@ -3493,6 +3495,12 @@ impl App {
     }
 }
 
+/// Whether `front` should keep game mode active while a scaling overlay covers one or more monitors.
+/// Focus on a regular app on another monitor exits game mode while leaving the covered monitor's bar hidden.
+fn scaling_front_is_game(scaling: &[isize], front: isize, known: bool, is_desktop: impl FnOnce() -> bool, monitor_of: impl FnOnce() -> isize, is_shell_overlay: impl FnOnce() -> bool) -> bool {
+    !scaling.is_empty() && front != 0 && !is_desktop() && (known || scaling.contains(&monitor_of())) && !is_shell_overlay()
+}
+
 /// Whether Smooth should step aside for a game.
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
@@ -3584,6 +3592,22 @@ mod tests {
         // Disabling the setting exits game mode immediately even while native Start is open.
         assert!(!step_aside_game(false, true, true, true, false));
         assert!(!step_aside_game(false, true, true, false, true));
+    }
+    #[test]
+    fn scaling_overlay_tracks_focused_monitor_and_respects_desktop_and_shell() {
+        let mon1 = 101;
+        let mon2 = 202;
+        // Windowed game or app on the scaled monitor enters game mode.
+        assert!(scaling_front_is_game(&[mon1], 1, false, || false, || mon1, || false));
+        // Regular app focused on another monitor exits game mode (mon1 stays covered).
+        assert!(!scaling_front_is_game(&[mon1], 2, false, || false, || mon2, || false));
+        // Cross-monitor scaling: known game focused on mon2 while overlay covers mon1 stays in game mode.
+        assert!(scaling_front_is_game(&[mon1], 2, true, || false, || mon2, || false));
+        // Desktop, null foreground, native shell overlay, or no active scaling overlay -> false.
+        assert!(!scaling_front_is_game(&[mon1], 3, false, || true, || mon1, || false));
+        assert!(!scaling_front_is_game(&[mon1], 0, true, || false, || mon1, || false));
+        assert!(!scaling_front_is_game(&[mon1], 4, false, || false, || mon1, || true));
+        assert!(!scaling_front_is_game(&[], 1, true, || false, || mon1, || false));
     }
     #[test]
     fn a_game_has_only_the_screens_it_covers() {

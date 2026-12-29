@@ -659,6 +659,81 @@ pub fn start_open() -> bool {
     unsafe { CoCreateInstance::<_, IAppVisibility>(&AppVisibility, None, CLSCTX_ALL).and_then(|v| v.IsLauncherVisible()) }.is_ok_and(|v| v.as_bool())
 }
 
+/// Whether `exe` is a scaling overlay (`LosslessScaling.exe`) whose topmost borderless output
+/// window sits over a windowed game.
+fn is_scaling_overlay_exe(exe: &str) -> bool {
+    file_stem(exe).eq_ignore_ascii_case("LosslessScaling")
+}
+
+/// Whether a window is a topmost borderless scaling overlay covering `q`.
+/// Unlike regular overlays filtered by `overlay_style`, its output window intentionally uses
+/// `WS_EX_TOPMOST` with click-through, no-activate, or tool-window styles over a windowed game.
+#[cfg(test)]
+fn is_fullscreen_scaling_overlay(exe: &str, class: &str, style: WINDOW_STYLE, ex: WINDOW_EX_STYLE, zoomed: bool, r: RECT, q: RECT) -> bool {
+    ex.contains(WS_EX_TOPMOST) && is_fullscreen_window(class, style, zoomed, r, q, || false) && is_scaling_overlay_exe(exe)
+}
+
+/// Monitors currently covered by a topmost borderless scaling overlay (`LosslessScaling.exe`).
+pub fn scaling_overlay_monitors(behind: &[isize]) -> Vec<isize> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    let me = unsafe { GetCurrentProcessId() };
+    let mut monitors: Vec<isize> = Vec::new();
+    for w in all {
+        unsafe {
+            if !IsWindowVisible(w).as_bool() || behind.contains(&id(w)) {
+                continue;
+            }
+            // Check topmost style before DWM cloaked/rect queries and before opening the process.
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
+            if !ex.contains(WS_EX_TOPMOST) || cloaked(w) {
+                continue;
+            }
+            let mut p = 0;
+            GetWindowThreadProcessId(w, Some(&mut p));
+            if p == 0 || p == me {
+                continue;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(w, &mut r).is_err() {
+                continue;
+            }
+            let m = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(m, &mut i).as_bool() {
+                continue;
+            }
+            let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
+            let c = class(w);
+            let zoomed = IsZoomed(w).as_bool();
+            if !is_fullscreen_window(&c, style, zoomed, r, i.rcMonitor, || false) {
+                continue;
+            }
+            let Some(exe) = process_path(p) else {
+                continue;
+            };
+            if is_scaling_overlay_exe(&exe) {
+                let id = m.0 as isize;
+                if !monitors.contains(&id) {
+                    monitors.push(id);
+                }
+            }
+        }
+    }
+    monitors
+}
+
+/// Whether `h` is the Windows desktop window (`Progman` or `WorkerW`).
+pub fn is_desktop(h: isize) -> bool {
+    h != 0 && matches!(class(hwnd(h)).as_str(), "Progman" | "WorkerW")
+}
+
 /// Whether `h` belongs to a native Windows shell overlay (Start menu, Search, Task View, etc.).
 pub fn shell_overlay(h: isize) -> bool {
     if h == 0 {
@@ -1080,6 +1155,31 @@ mod tests {
         assert!(!overlay_style(WS_EX_TOOLWINDOW | WS_EX_TOPMOST), "some players show a film in one");
         assert!(!overlay_style(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_APPWINDOW));
         assert!(!overlay_style(WS_EX_TOPMOST));
+    }
+    #[test]
+    fn scaling_overlay_matches_lossless_scaling_topmost_borderless_only() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let partial = RECT { left: 100, top: 100, right: 1280, bottom: 720 };
+        let ls = r"C:\SteamLibrary\steamapps\common\Lossless Scaling\LosslessScaling.exe";
+        let ls_lower = r"d:\games\losslessscaling.exe";
+        let overlay_ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+
+        assert!(is_fullscreen_scaling_overlay(ls, "LosslessScaling", WS_POPUP, overlay_ex, false, screen, screen));
+        assert!(is_fullscreen_scaling_overlay(ls_lower, "WindowsForms10.Window.8.app", WS_POPUP, WS_EX_TOPMOST, false, screen, screen));
+        // Without WS_EX_TOPMOST, normal/maximized UI window, partial rect, or shell class -> rejected.
+        assert!(!is_fullscreen_scaling_overlay(ls, "LosslessScaling", WS_POPUP, WS_EX_NOACTIVATE, false, screen, screen));
+        assert!(!is_fullscreen_scaling_overlay(ls, "LosslessScaling", WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, WS_EX_TOPMOST, true, screen, screen));
+        assert!(!is_fullscreen_scaling_overlay(ls, "LosslessScaling", WS_POPUP, overlay_ex, false, partial, screen));
+        assert!(!is_fullscreen_scaling_overlay(ls, "WorkerW", WS_POPUP, overlay_ex, false, screen, screen));
+        // Unrelated topmost borderless overlays stay ignored.
+        for other in [
+            r"C:\Users\me\AppData\Local\Discord\app\Discord.exe",
+            r"C:\Program Files\NVIDIA Corporation\NVIDIA Overlay.exe",
+            r"C:\Program Files\Smooth\smooth.exe",
+            r"C:\Games\FakeLosslessScaling.exe",
+        ] {
+            assert!(!is_fullscreen_scaling_overlay(other, "Overlay", WS_POPUP, overlay_ex, false, screen, screen), "{other}");
+        }
     }
     #[test]
     fn shell_overlay_identifies_windows_start_and_excludes_desktop_and_apps() {
